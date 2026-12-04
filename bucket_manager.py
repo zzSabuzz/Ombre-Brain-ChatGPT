@@ -1369,7 +1369,8 @@ class BucketManager:
         try:
             # Read once, get domain info and update type / 一次性读取
             post = frontmatter.load(file_path)
-            if str(post.get("type") or "").lower() in {"plan", "letter", "i"}:
+            original_type = str(post.get("type") or "dynamic").lower()
+            if original_type in {"plan", "letter", "i"}:
                 logger.warning("Refusing to archive isolated special memory: %s", bucket_id)
                 return False
             domain = post.get("domain", ["未分类"])
@@ -1382,6 +1383,7 @@ class BucketManager:
             dest = safe_path(archive_subdir, os.path.basename(file_path))
 
             # Update type marker then move file / 更新类型标记后移动文件
+            post["archived_from_type"] = original_type
             post["type"] = "archived"
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(frontmatter.dumps(post))
@@ -1398,17 +1400,24 @@ class BucketManager:
         logger.info(f"Archived bucket / 归档记忆桶: {bucket_id} → archive/{primary_domain}/")
         return True
 
-    async def activate(self, bucket_id: str) -> bool:
+    async def restore(self, bucket_id: str) -> bool:
         """
-        Move an archived bucket back to dynamic storage and mark it active.
-        将归档桶移回 dynamic，并标为 active。
+        Restore an archived ordinary bucket into dynamic storage.
+        将归档的普通记忆桶恢复到 dynamic，并重新激活。
         """
-        file_path = self._find_bucket_file(bucket_id)
+        file_path = self._find_bucket_file_in(self.archive_dir, bucket_id)
         if not file_path:
             return False
 
         try:
             post = frontmatter.load(file_path)
+            bucket_type = str(post.get("type") or "").lower()
+            archived_from_type = str(post.get("archived_from_type") or "").lower()
+            if bucket_type != "archived":
+                return False
+            if archived_from_type in {"plan", "letter", "i"}:
+                logger.warning("Refusing to restore isolated special memory: %s", bucket_id)
+                return False
             domain = post.get("domain", ["未分类"])
             if not isinstance(domain, list):
                 domain = [domain]
@@ -1416,13 +1425,19 @@ class BucketManager:
             target_dir = os.path.join(self.dynamic_dir, primary_domain)
             os.makedirs(target_dir, exist_ok=True)
             dest = safe_path(target_dir, os.path.basename(file_path))
+            if os.path.normpath(file_path) != os.path.normpath(str(dest)) and os.path.exists(dest):
+                raise FileExistsError(f"Restore destination already exists: {dest}")
 
             post["type"] = "dynamic"
             post["active"] = True
             post["deprecated"] = False
             post["resolved"] = False
-            post["updated_at"] = now_iso()
-            post["last_active"] = post.get("last_active") or post["updated_at"]
+            post["digested"] = False
+            post.metadata.pop("archived_from_type", None)
+            restored_at = now_iso()
+            post["updated_at"] = restored_at
+            post["last_active"] = restored_at
+            post["activation_count"] = post.get("activation_count", 0) + 1
             with open(file_path, "w", encoding="utf-8") as f:
                 f.write(frontmatter.dumps(post))
 
@@ -1430,12 +1445,16 @@ class BucketManager:
                 shutil.move(file_path, str(dest))
         except Exception as e:
             logger.error(
-                f"Failed to activate bucket / 恢复桶失败: {bucket_id}: {e}"
+                f"Failed to restore bucket / 恢复桶失败: {bucket_id}: {e}"
             )
             return False
 
-        logger.info(f"Activated bucket / 恢复记忆桶: {bucket_id} → dynamic/{primary_domain}/")
+        logger.info(f"Restored bucket / 恢复记忆桶: {bucket_id} → dynamic/{primary_domain}/")
         return True
+
+    async def activate(self, bucket_id: str) -> bool:
+        """Backward-compatible alias for dashboard callers."""
+        return await self.restore(bucket_id)
 
     # ---------------------------------------------------------
     # Internal: find bucket file across all three directories
@@ -1450,17 +1469,22 @@ class BucketManager:
         if not bucket_id:
             return None
         for dir_path in [self.permanent_dir, self.dynamic_dir, self.archive_dir, self.feel_dir, self.plans_dir, self.letters_dir, self.self_dir]:
-            if not os.path.exists(dir_path):
-                continue
-            for root, _, files in os.walk(dir_path):
-                for fname in files:
-                    if not fname.endswith(".md"):
-                        continue
-                    # Match by exact ID segment in filename
-                    # 通过文件名中的 ID 片段精确匹配
-                    name_part = fname[:-3]  # remove .md
-                    if name_part == bucket_id or name_part.endswith(f"_{bucket_id}"):
-                        return os.path.join(root, fname)
+            found = self._find_bucket_file_in(dir_path, bucket_id)
+            if found:
+                return found
+        return None
+
+    def _find_bucket_file_in(self, dir_path: str, bucket_id: str) -> Optional[str]:
+        """Recursively find a bucket only inside the requested storage root."""
+        if not bucket_id or not os.path.exists(dir_path):
+            return None
+        for root, _, files in os.walk(dir_path):
+            for fname in files:
+                if not fname.endswith(".md"):
+                    continue
+                name_part = fname[:-3]
+                if name_part == bucket_id or name_part.endswith(f"_{bucket_id}"):
+                    return os.path.join(root, fname)
         return None
 
     # ---------------------------------------------------------

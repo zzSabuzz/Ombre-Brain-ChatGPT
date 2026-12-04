@@ -146,6 +146,31 @@ def test_special_types_are_not_decayed_or_archived(tmp_path):
     assert result["checked"] == 0
 
 
+def test_restore_moves_archived_bucket_back_and_reactivates_it(tmp_path):
+    cfg = config(tmp_path)
+    manager = BucketManager(cfg)
+    bucket_id = run(manager.create("Bring this memory back", domain=["relationship"]))
+    before = run(manager.get(bucket_id))
+    before_count = before["metadata"].get("activation_count", 0)
+
+    assert run(manager.restore(bucket_id)) is False
+    assert run(manager.archive(bucket_id)) is True
+    archived = run(manager.get(bucket_id))
+    assert archived["metadata"]["type"] == "archived"
+    assert "archive" in Path(archived["path"]).parts
+
+    assert run(manager.restore(bucket_id)) is True
+    restored = run(manager.get(bucket_id))
+    assert restored["metadata"]["type"] == "dynamic"
+    assert restored["metadata"]["active"] is True
+    assert restored["metadata"]["resolved"] is False
+    assert restored["metadata"]["digested"] is False
+    assert restored["metadata"]["activation_count"] == before_count + 1
+    assert restored["metadata"]["last_active"]
+    assert "dynamic" in Path(restored["path"]).parts
+    assert run(manager.restore(bucket_id)) is False
+
+
 def test_plan_resolution_flag_off_then_conservative_path_on(tmp_path):
     cfg = config(tmp_path, auto_resolution=False)
     manager = BucketManager(cfg)

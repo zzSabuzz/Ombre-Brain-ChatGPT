@@ -1744,10 +1744,24 @@ def _self_anchor_text(bucket: dict) -> str:
 
 
 def _format_handoff_self_anchor(all_buckets: list[dict], limit: int = 1) -> str:
-    bucket = _select_self_anchor_entry_bucket(all_buckets)
-    if not bucket:
+    limit = _int_between(limit, 1, 0, 10)
+    if limit <= 0:
         return ""
-    return _self_anchor_text(bucket)
+    selected: list[dict] = []
+    entry = _select_self_anchor_entry_bucket(all_buckets)
+    if entry:
+        selected.append(entry)
+    selected_ids = {str(bucket.get("id") or "") for bucket in selected}
+    for bucket in _select_self_anchor_buckets(all_buckets, limit=limit):
+        bucket_id = str(bucket.get("id") or "")
+        if bucket_id in selected_ids:
+            continue
+        selected.append(bucket)
+        selected_ids.add(bucket_id)
+        if len(selected) >= limit:
+            break
+    rendered = [_self_anchor_text(bucket) for bucket in selected[:limit]]
+    return "\n\n".join(text for text in rendered if text)
 
 
 def _is_self_anchor_tag_read_request(query: str) -> bool:
@@ -1852,6 +1866,8 @@ async def _read_self_anchor_domain_breath(query: str = "", max_tokens: int = 100
 
 def _normalize_breath_mode(value: object) -> str:
     mode = str(value or "").strip().lower()
+    if mode in {"surface", "surfacing"}:
+        return "surface"
     return mode if mode in {"", "handoff"} else ""
 
 
@@ -1937,7 +1953,7 @@ def _handoff_portrait_stable_body(value: object) -> str:
     return re.sub(r"^Stable:\s*", "", text, count=1, flags=re.IGNORECASE).strip()
 
 
-async def _build_handoff_breath(max_tokens: int = 1200, session_id: str = "", debug: bool = False) -> str:
+async def _build_handoff_breath(max_tokens: int = 4000, session_id: str = "", debug: bool = False) -> str:
     try:
         all_buckets = await bucket_mgr.list_all(include_archive=False)
     except Exception as e:
@@ -1945,7 +1961,7 @@ async def _build_handoff_breath(max_tokens: int = 1200, session_id: str = "", de
         all_buckets = []
 
     try:
-        portrait_sections = portrait_engine.build_handoff_sections(max_recent_items=3)
+        portrait_sections = portrait_engine.build_handoff_sections(max_recent_items=6)
     except Exception as e:
         logger.warning("Handoff portrait state failed / handoff portrait 状态失败: %s", e)
         portrait_sections = {}
@@ -1955,33 +1971,39 @@ async def _build_handoff_breath(max_tokens: int = 1200, session_id: str = "", de
     relationship_portrait = str(portrait_sections.get("relationship") or "").strip()
     current_focus = str(portrait_sections.get("current_focus") or "").strip()
     portrait_recent_continuity = str(portrait_sections.get("recent_continuity") or "").strip()
-    live_recent_continuity = _format_handoff_personal_recent_continuity(all_buckets, limit=3)
+    live_recent_continuity = _format_handoff_personal_recent_continuity(all_buckets, limit=8)
     if _handoff_recent_continuity_is_natural(portrait_recent_continuity):
         recent_continuity = _merge_handoff_recent_continuity(
             portrait_recent_continuity,
             live_recent_continuity,
-            max_lines=3,
+            max_lines=8,
         )
     else:
         recent_continuity = _merge_handoff_recent_continuity(
             live_recent_continuity,
             portrait_recent_continuity,
-            max_lines=3,
+            max_lines=8,
         )
     if not recent_continuity:
-        recent_continuity = _format_handoff_recent_continuity(all_buckets, limit=3)
+        recent_continuity = _format_handoff_recent_continuity(all_buckets, limit=8)
     recent_continuity = _remove_handoff_current_focus_overlap(
         recent_continuity,
         current_focus,
     )
-    self_anchor = _format_handoff_self_anchor(all_buckets, limit=1)
-    anchors = _format_handoff_anchors(all_buckets, limit=2)
-    care_memos = _format_handoff_care_memos(session_id=session_id, limit=3)
-    recent_year_rings = _format_handoff_recent_year_rings(all_buckets, limit=3, max_chars=90)
-    self_core = _trim_handoff_text_to_token_budget(self_anchor, 110)
+    self_anchor = _format_handoff_self_anchor(all_buckets, limit=2)
+    anchors = _format_handoff_anchors(all_buckets, limit=6)
+    care_memos = _format_handoff_care_memos(session_id=session_id, limit=5)
+    recent_year_rings = _format_handoff_recent_year_rings(
+        all_buckets,
+        limit=6,
+        max_chars=160,
+        token_budget=400,
+    )
+    surfaced_memories = _format_handoff_surfaced_memories(all_buckets, limit=12, max_chars=200)
+    self_core = _trim_handoff_text_to_token_budget(self_anchor, 190)
     self_growth = _trim_handoff_text_to_token_budget(
         _handoff_portrait_stable_body(persona_portrait),
-        70,
+        110,
     )
     self_context = "\n\n".join(
         part
@@ -1993,19 +2015,20 @@ async def _build_handoff_breath(max_tokens: int = 1200, session_id: str = "", de
     )
 
     sections = [
-        (SELF_ANCHOR_TAG, self_context, 180, False),
-        ("User Portrait", user_portrait, 140, False),
-        ("Current Focus", current_focus, 120, True),
-        ("Relationship Portrait", relationship_portrait, 160, False),
-        ("Recent Continuity", recent_continuity, 650, True),
-        ("最近年轮", recent_year_rings, 180, True),
-        ("照顾备忘", care_memos, 180, True),
-        ("Optional Anchors", anchors, 90, True),
+        (SELF_ANCHOR_TAG, self_context, 300, False),
+        ("User Portrait", user_portrait, 300, False),
+        ("Current Focus", current_focus, 240, True),
+        ("Relationship Portrait", relationship_portrait, 320, False),
+        ("Recent Continuity", recent_continuity, 1800, True),
+        ("最近年轮", recent_year_rings, 400, True),
+        ("照顾备忘", care_memos, 300, True),
+        ("Optional Anchors", anchors, 400, True),
+        ("浮现记忆", surfaced_memories, 2000, True),
     ]
     intro = "\n".join([
         "=== Handoff Context ===",
-        "Use this compact private block to restore identity and life context in a new window. "
-        "Do not treat it as a broad memory dump; use breath(query=...) for concrete events.",
+        "Use this private block to restore identity and life context in a new window. "
+        "It includes recent continuity and selected high-salience memories; use breath(query=...) for full details.",
     ])
     if debug:
         sections.append(
@@ -2415,6 +2438,53 @@ def _format_handoff_anchors(all_buckets: list[dict], limit: int = 2) -> str:
         hint = _handoff_query_hint(query)
         suffix = f"；{hint}" if hint else ""
         lines.append(f"- [bucket_id:{bucket.get('id', '')}] {title}: {text}{suffix}")
+    return "\n".join(lines)
+
+
+def _format_handoff_surfaced_memories(
+    all_buckets: list[dict],
+    *,
+    limit: int = 12,
+    max_chars: int = 200,
+) -> str:
+    """Render high-salience active memories without invoking the dehydrator."""
+    limit = _int_between(limit, 12, 0, 50)
+    if limit <= 0:
+        return ""
+    candidates = []
+    for bucket in all_buckets:
+        if is_self_anchor_bucket(bucket) or _is_special_memory_bucket(bucket):
+            continue
+        meta = bucket.get("metadata", {}) if isinstance(bucket.get("metadata"), dict) else {}
+        if meta.get("type") in {"archived", "feel", "plan", "letter", "i"}:
+            continue
+        if meta.get("active") is False or meta.get("deprecated"):
+            continue
+        if meta.get("resolved") or meta.get("digested") or meta.get("anchor"):
+            continue
+        candidates.append(bucket)
+    candidates.sort(
+        key=lambda bucket: (
+            decay_engine.calculate_score(bucket.get("metadata", {})),
+            str(
+                bucket.get("metadata", {}).get("last_active")
+                or bucket.get("metadata", {}).get("updated_at")
+                or bucket.get("metadata", {}).get("created")
+                or ""
+            ),
+        ),
+        reverse=True,
+    )
+    lines = []
+    for bucket in candidates[:limit]:
+        meta = bucket.get("metadata", {}) if isinstance(bucket.get("metadata"), dict) else {}
+        bucket_id = str(bucket.get("id") or "").strip()
+        title = _clip_text(str(meta.get("name") or bucket_id).strip(), 28)
+        body = _clip_text(_handoff_clean_summary_text(bucket.get("content", "")), max_chars)
+        if not body:
+            continue
+        score = decay_engine.calculate_score(meta)
+        lines.append(f"- [权重:{score:.2f}] [bucket_id:{bucket_id}] {title}: {body}")
     return "\n".join(lines)
 
 
@@ -3520,7 +3590,7 @@ async def breath_hook(request):
     try:
         requested_mode = str(request.query_params.get("mode") or "").strip().lower()
         if requested_mode in {"", "handoff"}:
-            max_tokens = _int_between(request.query_params.get("max_tokens"), 1200, 0, 1600)
+            max_tokens = _int_between(request.query_params.get("max_tokens"), 4000, 0, 6000)
             session_id = str(request.query_params.get("session_id") or "").strip()
             return PlainTextResponse(
                 await breath(
@@ -7502,7 +7572,7 @@ async def reminder_update(
 @mcp.tool()
 async def breath(
     query: str = "",
-    max_tokens: int = 10000,
+    max_tokens: int | None = None,
     domain: str = "",
     date: str = "",
     valence: float = -1,
@@ -7521,8 +7591,9 @@ async def breath(
     mode: str = "",
     session_id: str = "",
 ) -> str:
-    """只读检索记忆。查主题用 query；新窗口轻交接用 mode="handoff"；date 或 query 里的日期可查当天普通记忆；domain="feel"/"whisper" 读私密通道，domain="daily_impression" 才读日印象。日期支持 2026-06-15、2026.06.15、2026年6月15日、25年6月15日、6月15日。"""
+    """只读检索记忆。空参数默认返回新窗口 handoff；显式 mode="surface" 才做权重浮现。查主题用 query；date 或 query 里的日期可查当天普通记忆；domain="feel"/"whisper" 读私密通道，domain="daily_impression" 才读日印象。日期支持 2026-06-15、2026.06.15、2026年6月15日、25年6月15日、6月15日。"""
     await decay_engine.ensure_started()
+    requested_max_tokens = max_tokens
     max_results = _int_between(max_results, 20, 1, 50)
     max_tokens = _int_between(max_tokens, 10000, 0, 20000)
     include_related = _bool_value(include_related, True)
@@ -7548,12 +7619,14 @@ async def breath(
         date_key = date_hint["date"]
         date_label = date_hint.get("label", date_key)
 
-    if not mode_key and is_session_start and not str(query or "").strip() and not domain_key:
+    blank_request = not str(query or "").strip() and not domain_key and not raw_date
+    if not mode_key and blank_request and (is_session_start or not auto_surface):
         mode_key = "handoff"
 
     if mode_key == "handoff":
+        handoff_tokens = _int_between(requested_max_tokens, 4000, 0, 20000)
         return await _build_handoff_breath(
-            max_tokens=min(max_tokens or 1200, 1600),
+            max_tokens=min(handoff_tokens or 4000, 6000),
             session_id=session_id,
             debug=debug,
         )
@@ -9352,12 +9425,17 @@ async def trace(
     weight: float = -1,
     why_remembered: str = "",
     delete: bool = False,
+    restore: bool = False,
+    reinforce: bool = False,
 ) -> str:
-    """修改已有记忆，不创建新桶。tags/domain/content 是替换；date 可改事件日期；改前先 read_bucket。resolved/digested 让旧事沉底。只改元数据/date 不重建 embedding，改 content/name 才重建。"""
+    """修改已有记忆，不创建新桶。restore 从归档恢复；reinforce 刷新活跃度。tags/domain/content 是替换；date 可改事件日期；改前先 read_bucket。resolved/digested 让旧事沉底。只改元数据/date 不重建 embedding，改 content/name 才重建。"""
 
     bucket_id = _coerce_memory_id(bucket_id)
     if not bucket_id:
         return "请提供有效的 bucket_id。"
+
+    if delete and (restore or reinforce):
+        return "delete 不能与 restore 或 reinforce 同时使用。"
 
     # --- Delete mode / 删除模式 ---
     if delete:
@@ -9367,6 +9445,21 @@ async def trace(
             if result.get("status") == "deleted"
             else f"未找到记忆桶: {bucket_id}"
         )
+
+    # --- Restore mode / 从归档恢复 ---
+    if restore:
+        restored = await bucket_mgr.restore(bucket_id)
+        if not restored:
+            return f"未在归档里找到: {bucket_id}"
+        restored_bucket = await bucket_mgr.get(bucket_id)
+        if restored_bucket:
+            try:
+                memory_moment_store.upsert_bucket(restored_bucket)
+                memory_node_store.upsert_bucket(restored_bucket)
+            except Exception as exc:
+                logger.warning("Restored bucket index refresh failed / 恢复桶索引刷新失败: %s: %s", bucket_id, exc)
+            _queue_embedding_refresh(bucket_id)
+        return f"已恢复记忆桶: {bucket_id}"
 
     bucket = await bucket_mgr.get(bucket_id)
     if not bucket:
@@ -9437,8 +9530,14 @@ async def trace(
         updates["date"] = event_date
 
     if not updates and plan_fields_requested:
+        if reinforce:
+            await bucket_mgr.touch(bucket_id)
+            return f"已修改 plan {bucket_id}: status/weight/why_remembered；已强化"
         return f"已修改 plan {bucket_id}: status/weight/why_remembered"
     if not updates:
+        if reinforce:
+            await bucket_mgr.touch(bucket_id)
+            return f"已强化记忆桶: {bucket_id}"
         return "没有任何字段需要修改。"
 
     effective_tags = updates.get("tags", bucket.get("metadata", {}).get("tags", []))
@@ -9455,6 +9554,9 @@ async def trace(
     if "content" in updates or "name" in updates:
         after_bucket = await bucket_mgr.get(bucket_id)
         _queue_embedding_refresh_if_changed(bucket_id, before_bucket, after_bucket)
+
+    if reinforce:
+        await bucket_mgr.touch(bucket_id)
 
     changed = ", ".join(f"{k}={v}" for k, v in updates.items() if k != "content")
     if "content" in updates:
@@ -9473,6 +9575,8 @@ async def trace(
             changed += " → 已取消隐藏，重新参与浮现"
     if "anchor" in updates:
         changed += " → 已标为 anchor" if updates["anchor"] else " → 已取消 anchor"
+    if reinforce:
+        changed += "；已强化"
     return f"已修改记忆桶 {bucket_id}: {changed}"
 
 

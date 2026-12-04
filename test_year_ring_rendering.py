@@ -195,3 +195,111 @@ def test_handoff_budget_keeps_continuity_and_recent_year_rings():
     assert "=== 最近年轮 ===" in rendered
     assert "年轮0" in rendered
     assert server.count_tokens_approx(rendered) <= 1600
+
+
+def test_empty_breath_defaults_to_expanded_handoff(monkeypatch):
+    calls = []
+
+    async def fake_ensure_started():
+        return None
+
+    async def fake_handoff(*, max_tokens, session_id, debug):
+        calls.append((max_tokens, session_id, debug))
+        return "handoff-ok"
+
+    monkeypatch.setattr(server.decay_engine, "ensure_started", fake_ensure_started)
+    monkeypatch.setattr(server, "_build_handoff_breath", fake_handoff)
+
+    assert asyncio.run(server.breath()) == "handoff-ok"
+    assert calls[-1][0] == 4000
+    assert asyncio.run(server.breath(mode="handoff", max_tokens=10000)) == "handoff-ok"
+    assert calls[-1][0] == 6000
+
+
+def test_handoff_surfaced_memories_keeps_top_active_ordinary_buckets(monkeypatch):
+    monkeypatch.setattr(
+        server.decay_engine,
+        "calculate_score",
+        lambda metadata: float(metadata.get("test_score", 0)),
+    )
+    buckets = []
+    for index in range(14):
+        buckets.append(
+            {
+                "id": f"memory-{index}",
+                "content": f"普通记忆正文 {index}",
+                "metadata": {
+                    "name": f"普通记忆 {index}",
+                    "type": "dynamic",
+                    "test_score": index,
+                },
+            }
+        )
+    buckets.extend(
+        [
+            {
+                "id": "resolved",
+                "content": "不该出现",
+                "metadata": {"type": "dynamic", "resolved": True, "test_score": 99},
+            },
+            {
+                "id": "plan",
+                "content": "不该出现",
+                "metadata": {"type": "plan", "test_score": 98},
+            },
+        ]
+    )
+
+    rendered = server._format_handoff_surfaced_memories(buckets, limit=12, max_chars=200)
+
+    assert len(rendered.splitlines()) == 12
+    assert "memory-13" in rendered
+    assert "memory-2" in rendered
+    assert "[bucket_id:memory-1]" not in rendered
+    assert "resolved" not in rendered
+    assert "plan" not in rendered
+
+
+def test_trace_restore_and_reinforce_are_exposed(monkeypatch):
+    class FakeManager:
+        def __init__(self):
+            self.touched = []
+
+        async def restore(self, bucket_id):
+            return bucket_id == "archived-1"
+
+        async def get(self, bucket_id):
+            return {
+                "id": bucket_id,
+                "content": "正文",
+                "metadata": {"type": "dynamic", "name": "恢复记忆"},
+            }
+
+        async def touch(self, bucket_id):
+            self.touched.append(bucket_id)
+
+    class FakeIndex:
+        def __init__(self):
+            self.ids = []
+
+        def upsert_bucket(self, bucket):
+            self.ids.append(bucket["id"])
+
+    manager = FakeManager()
+    moments = FakeIndex()
+    nodes = FakeIndex()
+    queued = []
+    monkeypatch.setattr(server, "bucket_mgr", manager)
+    monkeypatch.setattr(server, "memory_moment_store", moments)
+    monkeypatch.setattr(server, "memory_node_store", nodes)
+    monkeypatch.setattr(server, "_queue_embedding_refresh", lambda bucket_id: queued.append(bucket_id))
+
+    restored = asyncio.run(server.trace("archived-1", restore=True))
+    reinforced = asyncio.run(server.trace("active-1", reinforce=True))
+
+    assert restored == "已恢复记忆桶: archived-1"
+    assert moments.ids == ["archived-1"]
+    assert nodes.ids == ["archived-1"]
+    assert queued == ["archived-1"]
+    assert reinforced == "已强化记忆桶: active-1"
+    assert manager.touched == ["active-1"]
